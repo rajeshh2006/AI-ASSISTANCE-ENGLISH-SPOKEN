@@ -3,8 +3,16 @@ import { sendChatTurn } from "../services/api";
 
 const SILENCE_COMMIT_MS = 2000;
 const RESTART_DELAY_MS = 150;
+const MOBILE_RESTART_DELAY_MS = 350;
 const SILENT_WAV_DATA_URI =
   "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
+function isMobileBrowser() {
+  if (typeof navigator === "undefined") {
+    return false;
+  }
+  return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+}
 
 function getSpeechRecognitionConstructor() {
   if (typeof window === "undefined") {
@@ -61,6 +69,7 @@ export function useConversationLoop({ selectedVoice, speechLang, conversationMod
   const interimTranscriptRef = useRef("");
   const isSubmittingRef = useRef(false);
   const audioCaptureRetriedRef = useRef(false);
+  const micPermissionGrantedRef = useRef(false);
 
   useEffect(() => {
     selectedVoiceRef.current = selectedVoice;
@@ -77,6 +86,29 @@ export function useConversationLoop({ selectedVoice, speechLang, conversationMod
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+
+  useEffect(() => {
+    let mounted = true;
+    if (typeof navigator !== "undefined" && navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: "microphone" })
+        .then((permStatus) => {
+          if (!mounted) {
+            return;
+          }
+          micPermissionGrantedRef.current = permStatus.state === "granted";
+          permStatus.onchange = () => {
+            micPermissionGrantedRef.current = permStatus.state === "granted";
+          };
+        })
+        .catch(() => {
+          // Permissions API for microphone is not supported on all browsers.
+        });
+    }
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (status !== "thinking") {
@@ -189,11 +221,8 @@ export function useConversationLoop({ selectedVoice, speechLang, conversationMod
     }
   }, []);
 
-  const acquireNoiseCancelledStream = useCallback(async () => {
+  const ensureMicrophonePermission = useCallback(async () => {
     if (!navigator?.mediaDevices?.getUserMedia) {
-      return;
-    }
-    if (mediaStreamRef.current) {
       return;
     }
     const stream = await navigator.mediaDevices.getUserMedia({
@@ -203,7 +232,16 @@ export function useConversationLoop({ selectedVoice, speechLang, conversationMod
         autoGainControl: { ideal: true },
       },
     });
-    mediaStreamRef.current = stream;
+    // Release the MediaStream tracks immediately so Android SpeechRecognition
+    // has exclusive hardware access to the microphone.
+    stream.getTracks().forEach((track) => {
+      try {
+        track.stop();
+      } catch {
+        // Ignore cleanup errors.
+      }
+    });
+    micPermissionGrantedRef.current = true;
   }, []);
 
   const beginListeningRef = useRef(null);
@@ -377,9 +415,12 @@ export function useConversationLoop({ selectedVoice, speechLang, conversationMod
     setLiveTranscript("");
     updateStatus("listening");
 
+    const mobile = isMobileBrowser();
     const recognition = new SpeechRecognition();
     recognition.lang = speechLangRef.current || "en-US";
-    recognition.continuous = true;
+    // Android Chrome's SpeechRecognition is far more reliable with continuous = false
+    // and automatic restart on onend rather than continuous = true.
+    recognition.continuous = !mobile;
     recognition.interimResults = true;
     recognition.maxAlternatives = 1;
     recognitionRef.current = recognition;
@@ -439,12 +480,28 @@ export function useConversationLoop({ selectedVoice, speechLang, conversationMod
       }
 
       if (code === "not-allowed" || code === "service-not-allowed") {
-        setError("Microphone permission denied. Please allow mic access and try again.");
+        micPermissionGrantedRef.current = false;
+        setError("Microphone permission denied. Allow Microphone in Chrome site settings and Google app permissions.");
         isCallActiveRef.current = false;
         setIsCallActive(false);
         stopMediaStream();
         stopRecognition();
         updateStatus("idle");
+        return;
+      }
+
+      if (code === "network") {
+        setError("Speech recognition network error. Check your internet connection and try again.");
+        isCallActiveRef.current = false;
+        setIsCallActive(false);
+        stopRecognition();
+        updateStatus("idle");
+        return;
+      }
+
+      if (code === "language-not-supported") {
+        setError(`Mic language (${speechLangRef.current}) is not supported on this device. Switching to en-US...`);
+        speechLangRef.current = "en-US";
         return;
       }
 
@@ -471,11 +528,12 @@ export function useConversationLoop({ selectedVoice, speechLang, conversationMod
       }
 
       // Keep hands-free loop alive if browser stopped recognition after silence.
+      const restartDelay = isMobileBrowser() ? MOBILE_RESTART_DELAY_MS : RESTART_DELAY_MS;
       restartTimerRef.current = setTimeout(() => {
         if (isCallActiveRef.current && statusRef.current === "listening") {
           beginListeningRef.current?.();
         }
-      }, RESTART_DELAY_MS);
+      }, restartDelay);
     };
 
     try {
@@ -503,29 +561,33 @@ export function useConversationLoop({ selectedVoice, speechLang, conversationMod
       return;
     }
 
-    try {
-      await acquireNoiseCancelledStream();
-    } catch (err) {
-      if (err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError") {
-        const msg = String(err?.message || "").toLowerCase();
-        if (msg.includes("system")) {
-          setError(
-            "macOS Microphone permission blocked for your browser. Open System Settings -> Privacy & Security -> Microphone and enable your browser, then reload."
-          );
-        } else {
-          setError(
-            "Microphone permission blocked. Click the site settings icon in your browser address bar, set Microphone to Allow, and reload."
-          );
+    // If mic permission is already granted, start SpeechRecognition synchronously
+    // inside the user's tap gesture so Android Chrome doesn't drop audio focus.
+    if (!micPermissionGrantedRef.current) {
+      try {
+        await ensureMicrophonePermission();
+      } catch (err) {
+        if (err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError") {
+          const msg = String(err?.message || "").toLowerCase();
+          if (msg.includes("system")) {
+            setError(
+              "System Microphone permission blocked for your browser. Open System Settings -> Privacy & Security -> Microphone and enable your browser, then reload."
+            );
+          } else {
+            setError(
+              "Microphone permission blocked. Click the site settings icon in your browser address bar, set Microphone to Allow, and reload."
+            );
+          }
+          return;
         }
-        return;
+        // Continue cleanly if getUserMedia constraints aren't supported; SpeechRecognition requests mic itself.
       }
-      // Continue cleanly if getUserMedia constraints aren't supported; SpeechRecognition requests mic itself.
     }
 
     isCallActiveRef.current = true;
     setIsCallActive(true);
     beginListening();
-  }, [acquireNoiseCancelledStream, beginListening, unlockAudioElement]);
+  }, [beginListening, ensureMicrophonePermission, unlockAudioElement]);
 
   const endConversation = useCallback(() => {
     isCallActiveRef.current = false;
@@ -575,11 +637,13 @@ export function useConversationLoop({ selectedVoice, speechLang, conversationMod
       unlockAudioElement();
       if (!isCallActiveRef.current && getSpeechRecognitionConstructor()) {
         let micReady = true;
-        try {
-          await acquireNoiseCancelledStream();
-        } catch (err) {
-          if (err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError") {
-            micReady = false;
+        if (!micPermissionGrantedRef.current) {
+          try {
+            await ensureMicrophonePermission();
+          } catch (err) {
+            if (err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError") {
+              micReady = false;
+            }
           }
         }
         if (micReady) {
@@ -589,7 +653,7 @@ export function useConversationLoop({ selectedVoice, speechLang, conversationMod
       }
       await submitTurn(topic.prompt, { displayLabel: topic.label });
     },
-    [acquireNoiseCancelledStream, submitTurn, unlockAudioElement]
+    [ensureMicrophonePermission, submitTurn, unlockAudioElement]
   );
 
   const sendManualMessage = useCallback(
